@@ -1,0 +1,106 @@
+name: Build Kindle book from HTML
+
+on:
+  workflow_dispatch:
+    inputs:
+      book_title:
+        description: "书名；留空时从 index.html 的 <title> 读取"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine book title and filename
+        id: book
+        env:
+          BOOK_TITLE_INPUT: ${{ inputs.book_title }}
+        run: |
+          BOOK_SLUG="${GITHUB_REPOSITORY##*/}"
+          BOOK_TITLE=$(python3 - <<'PY'
+          import os
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          class PageTitleParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.in_title = False
+                  self.parts = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() == "title":
+                      self.in_title = True
+
+              def handle_endtag(self, tag):
+                  if tag.lower() == "title":
+                      self.in_title = False
+
+              def handle_data(self, data):
+                  if self.in_title:
+                      self.parts.append(data)
+
+          title = " ".join(os.environ.get("BOOK_TITLE_INPUT", "").split())
+          if not title:
+              parser = PageTitleParser()
+              parser.feed(Path("index.html").read_text(encoding="utf-8"))
+              title = " ".join("".join(parser.parts).split())
+          print(title or os.environ["GITHUB_REPOSITORY"].rsplit("/", 1)[-1])
+          PY
+          )
+          printf 'slug=%s\n' "$BOOK_SLUG" >> "$GITHUB_OUTPUT"
+          printf 'title=%s\n' "$BOOK_TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Install Calibre
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y calibre
+          ebook-convert --version
+
+      - name: Convert HTML to EPUB and AZW3
+        env:
+          BOOK_TITLE: ${{ steps.book.outputs.title }}
+          BOOK_SLUG: ${{ steps.book.outputs.slug }}
+        run: |
+          set -euo pipefail
+          test -s index.html
+          mkdir -p out
+          ebook-convert index.html "out/$BOOK_SLUG.epub" \
+            --title "$BOOK_TITLE" \
+            --language zh-CN
+          ebook-convert "out/$BOOK_SLUG.epub" "out/$BOOK_SLUG.azw3"
+
+          {
+            echo "### Kindle 构建结果：$BOOK_TITLE"
+            echo "- EPUB：$(du -h "out/$BOOK_SLUG.epub" | cut -f1)"
+            echo "- AZW3：$(du -h "out/$BOOK_SLUG.azw3" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kindle-book-${{ steps.book.outputs.slug }}
+          path: out/
+          if-no-files-found: error
+
+      - name: Publish book files to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOK_TITLE: ${{ steps.book.outputs.title }}
+          BOOK_SLUG: ${{ steps.book.outputs.slug }}
+        run: |
+          TAG="kindle-book-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            "out/$BOOK_SLUG.epub" \
+            "out/$BOOK_SLUG.azw3" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$BOOK_TITLE - Kindle ${GITHUB_RUN_NUMBER}" \
+            --notes "由 index.html 自动转换。书名：${BOOK_TITLE}。源码提交：${GITHUB_SHA}" \
+            --target "$GITHUB_SHA"
